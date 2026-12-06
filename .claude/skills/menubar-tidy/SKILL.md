@@ -36,7 +36,7 @@ Swift 1ファイル(`menubar-tidy.swift`)を `swiftc` でビルドし、`setup.s
 macOS が保存している。値は右端からの距離で、大きいほど左。⌘ドラッグで並べ替えるとこの値が書き換わる。
 
 - **保存**: メニューバーに項目を出しているプロセスを CGWindowList から集め、各アプリの領域の上のキーを
-  `layout.json` に書き出す。保存先は menubar-tidy の領域の `LayoutPath`(なければ `~/Library/Application Support/menubar-tidy/layout.json`)。
+  `menubar-tidy-layout.json` に書き出す。保存先は menubar-tidy の領域の `LayoutPath`(なければ `~/Library/Application Support/menubar-tidy/menubar-tidy-layout.json`)。
   dotfiles などからシンボリックリンクで置けるように、書き込む前に最後の要素のリンクをたどってリンク先へ書く。
   `.atomic` の書き込みは一時ファイルとの置き換えなので、リンクのパスへそのまま書くとリンクが普通のファイルに変わってしまう。
   ファイル内のホームフォルダのパスは `~` に縮めて書き、読むときに戻す(別の Mac で使い回せるように)

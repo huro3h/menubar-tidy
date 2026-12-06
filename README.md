@@ -26,12 +26,12 @@ Swift の1ファイルで、launchd に登録して常駐させる。macOS 15 Se
 ### 並びを保存して戻す
 
 メニューの「いまの並びを保存」で、メニューバーに出ている全アプリの並びを
-`~/Library/Application Support/menubar-tidy/layout.json` に保存する。
+`~/Library/Application Support/menubar-tidy/menubar-tidy-layout.json` に保存する。
 
 保存先は `LayoutPath` で変えられる。`~` から書いてよい。
 
 ```sh
-defaults write menubar-tidy LayoutPath "~/path/to/layout.json"
+defaults write menubar-tidy LayoutPath "~/path/to/menubar-tidy-layout.json"
 defaults delete menubar-tidy LayoutPath   # 既定の場所に戻す
 ```
 
