@@ -15,7 +15,7 @@ Swift 1ファイル(`menubar-tidy.swift`)を `swiftc` でビルドし、`setup.s
 |---|---|---|
 | 隠す | 区切りの `length` で画面外へ押し出す | 「メニューバーに表示を許可」(`trackedApplications`)の `isAllowed` を切り替える |
 | 隠す対象 | 区切りより左にある項目 | 設定 `HiddenApps` に入れたアプリ(メニューの「設定…」で開くウィンドウで選ぶ) |
-| 並びの保存と復元 | あり | なし(メニューに出さない) |
+| 並びの保存と復元 | 各アプリの `Preferred Position` を書き戻し、ずれたアプリを起動し直す | MenuBarAgent の `TrailingItemPreferredPositions` を書き戻す(再起動なし) |
 | 要る許可 | なし | `build/menubar-tidy` へのフルディスクアクセス |
 
 ## 着手時
@@ -23,8 +23,9 @@ Swift 1ファイル(`menubar-tidy.swift`)を `swiftc` でビルドし、`setup.s
 - 動作確認の前に、メニューバーを整理する他のアプリ(Ice など)が動いていないか確かめる。両方が隠すと、
   どちらが何を隠しているか分からなくなる
 - `sw_vers` で macOS のバージョンを確かめる。27 以降かどうかで、下のどの説明が当てはまるかが変わる
-- `build/menubar-tidy --list` で、メニューバーに項目を出しているアプリと、各アプリに保存されている位置を一覧できる
-  (CGWindowList から集めるので、macOS 27 ではほとんど出ない)
+- `build/menubar-tidy --list` で並びを一覧できる。macOS 26 以前はメニューバーに項目を出しているアプリと各アプリに保存されている位置、
+  macOS 27 は `TrailingItemPreferredPositions` の中身(フルディスクアクセスが要るので、下の `--tracked` と同じく launchd から起動する)
+- `build/menubar-tidy --save` で並びを保存し、`--restore`(macOS 27 のみ)で保存した並びに戻す
 - `build/menubar-tidy --tracked` で、macOS 27 の `trackedApplications` を一覧できる(`on`/`off` と、menubar-tidy が
   オフにした印 `*`)。ターミナルから起動すると iTerm2 側の許可で判定されて読めないので、launchd から起動する。
   `launchctl submit -l local.menubar-tidy.probe -o <ログ> -e <ログ> -- <絶対パス>/build/menubar-tidy --tracked` で
@@ -42,9 +43,32 @@ Swift 1ファイル(`menubar-tidy.swift`)を `swiftc` でビルドし、`setup.s
   収まりきらない項目はノッチの裏と同じ扱いで消える。長すぎて収まらないと区切りの幅がないものとして扱われ、左の項目が全部元に戻る
   (10000 はこれに当たり、AX では幅 5002 と報告されるのに実際の並びでは幅ゼロ)。全部隠れる長さの範囲は数十 px しかなく、
   手前のアプリのメニューの幅とディスプレイの幅で変わるうえ、区切りの長さは全ディスプレイ共通なので、長さの調整では直せない
-- **並び順は macOS が自分で決める。** ⌘ドラッグで覚えさせた並びは通らず、各アプリの `NSStatusItem Preferred Position` も
-  ほぼ書かれない。そのため「並びの保存と復元」は 27 以降ではメニューに出さない
-- `defaults read com.apple.MenuBarAgent` には分析用の値しかない。`~/Library/Containers/com.apple.MenuBarAgent` は保護されていて読めない
+- **並び順は MenuBarAgent が1か所にまとめて覚える。** ⌘ドラッグで並べ替えられ、アプリを起動し直しても残る。ただし各アプリの
+  `NSStatusItem Preferred Position` には書かれない(macOS 26 以前に書かれた値が残っているだけ)。記録先は下の
+  「並びの記録先(macOS 27)」
+
+### 並びの記録先(macOS 27)
+
+- グループコンテナ `~/Library/Group Containers/com.apple.MenuBar` の、アプリ ID `com.apple.MenuBar`、キー `TrailingItemPreferredPositions`
+  (ファイルは `Library/Preferences/com.apple.MenuBar.plist`)。`trackedApplications` とは別のコンテナ
+- 値は辞書。キーは他社アプリが `status:<バンドル ID か実行ファイル名>::<autosaveName>`(例: `status:au.id.haroldchu.mac.Bandwidth::Item-0`、
+  `status:menubar-tidy::menubar-tidy-icon`)、標準の項目が `module:<名前>`(`module:Clock`・`module:WiFi`・`module:Battery` など)。
+  数値は右端からの距離で、大きいほど左(macOS 26 以前の `Preferred Position` と同じ向き)。`module:Clock` が 0
+- 「メニューバーに表示を許可」でオフになっているアプリは入っていない
+- `_CFPreferencesSetValueWithContainer` で辞書を書き換えて同期すると、MenuBarAgent がすぐに並べ直す(アプリの再起動は要らない)。
+  `MenuBarCore.DefaultsKVO` でこのキーを監視しているため
+- 読み書きには `trackedApplications` と同じく、フルディスクアクセスが要る
+- `com.apple.MenuBarAgent`(`~/Library/Preferences`)には分析用の値しかなく、`~/Library/Containers/com.apple.MenuBarAgent` は空に近い
+
+### 並びの保存と復元(macOS 27 以降)
+
+- **保存**: `TrailingItemPreferredPositions` の辞書をそのまま `menubar-tidy-layout.json` の `menuBar` に書く。
+  `apps`(macOS 26 以前の並び)は前の内容を残すので、同じファイルを 26 以前の Mac と使い回せる。26 以前で保存するときは逆に `menuBar` を残す
+- **ずれ**: 保存した項目のうち、いまの辞書にもあって値が 0.5 より離れているもの(`MenuBarPositions.drifted`)。
+  いまの辞書にない項目(隠しているアプリ・入れていないアプリ)は数えない
+- **復元**: いまの辞書を読み、ずれた項目だけ保存した値に置き換えて辞書ごと書き戻す。いまの辞書にない項目は書き足さない。
+  MenuBarAgent がすぐ並べ直すので、確認ダイアログもアプリの再起動もない
+- 共通の読み書きは `ContainerPrefs`(`_CFPreferences…WithContainer` を dlsym で引く)。`TrackedApps` も同じものを使う
 
 ## 仕組み
 
@@ -89,7 +113,7 @@ Swift 1ファイル(`menubar-tidy.swift`)を `swiftc` でビルドし、`setup.s
 - 上に「表示」、下に「非表示」のパレットを置き、アプリをアイコンと名前のタイルで並べる。タイルを `.draggable(id)`(文字列)で
   もう一方のパレットの `.dropDestination(for: String.self)` へ落とすと、すぐ `HiddenApps` を書き換えて `applyRevealState` を呼ぶ。
   隠している間に非表示へ移したアプリはその場で消える。タイルの右クリックメニューの「非表示に移す」「表示に移す」も同じ処理
-- パレット内の並びは名前順。macOS 27 では並び順を変えられないので、並べ替えは受け付けない
+- パレット内の並びは名前順で、並べ替えは受け付けない。メニューバーの並びは ⌘ドラッグで変える
 - 状態の注記(「システム設定でオフになっています」「メニューバーに出ていません」)はアイコンを薄くして名前の下に出す
 - ウィンドウが前に来るたび(`didBecomeKeyNotification`)に `trackedApplications` を読み直す。閉じても破棄せず使い回す
 - **`@State` は使わない。** macOS 27 の SDK では `@State` がマクロ(`SwiftUIMacros.StateMacro`)になっていて、Command Line Tools の

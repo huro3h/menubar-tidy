@@ -43,6 +43,7 @@ struct AppEntry: Codable {
 struct SavedLayout: Codable {
   var savedAt: Date
   var apps: [AppEntry]
+  var menuBar: [String: Double]?
 }
 
 enum Prefs {
@@ -84,14 +85,10 @@ enum Prefs {
   }
 }
 
-enum TrackedApps {
+enum ContainerPrefs {
   typealias CopyFn = @convention(c) (CFString, CFString, CFString, CFString, CFString) -> Unmanaged<CFPropertyList>?
   typealias SetFn = @convention(c) (CFString, CFPropertyList?, CFString, CFString, CFString, CFString) -> Void
   typealias SyncFn = @convention(c) (CFString, CFString, CFString, CFString) -> DarwinBoolean
-
-  static let key = "trackedApplications" as CFString
-  static let appID = "group.com.apple.controlcenter" as CFString
-  static let container = home.appendingPathComponent("Library/Group Containers/group.com.apple.controlcenter").path as CFString
 
   static let functions: (CopyFn, SetFn, SyncFn)? = {
     guard let h = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW),
@@ -101,16 +98,27 @@ enum TrackedApps {
     return (unsafeBitCast(c, to: CopyFn.self), unsafeBitCast(s, to: SetFn.self), unsafeBitCast(y, to: SyncFn.self))
   }()
 
-  static var isSupported: Bool {
-    if #available(macOS 27, *) { return functions != nil }
-    return false
+  static func copy(_ key: String, appID: String, container: String) -> Any? {
+    guard let (copy, _, sync) = functions else { return nil }
+    _ = sync(appID as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container as CFString)
+    return copy(key as CFString, appID as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost,
+                container as CFString)?.takeRetainedValue()
   }
 
+  static func set(_ key: String, _ value: CFPropertyList, appID: String, container: String) -> Bool {
+    guard let (_, setValue, sync) = functions else { return false }
+    setValue(key as CFString, value, appID as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container as CFString)
+    return sync(appID as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container as CFString).boolValue
+  }
+}
+
+enum TrackedApps {
+  static let key = "trackedApplications"
+  static let appID = "group.com.apple.controlcenter"
+  static let container = home.appendingPathComponent("Library/Group Containers/group.com.apple.controlcenter").path
+
   static func read() -> [Any]? {
-    guard let (copy, _, sync) = functions else { return nil }
-    _ = sync(appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container)
-    guard let value = copy(key, appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container)?.takeRetainedValue(),
-          let data = value as? Data,
+    guard let data = ContainerPrefs.copy(key, appID: appID, container: container) as? Data,
           let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Any],
           list.count % 2 == 0 else { return nil }
     return list
@@ -154,7 +162,7 @@ enum TrackedApps {
 
   @discardableResult
   static func set(_ changes: [String: Bool]) -> Set<String> {
-    guard !changes.isEmpty, let (_, setValue, sync) = functions, var list = read() else { return [] }
+    guard !changes.isEmpty, var list = read() else { return [] }
     var applied = Set<String>()
     for i in stride(from: 0, to: list.count, by: 2) {
       guard let id = id(ofKey: list[i]), let allowed = changes[id],
@@ -165,9 +173,41 @@ enum TrackedApps {
     }
     guard !applied.isEmpty,
           let data = try? PropertyListSerialization.data(fromPropertyList: list, format: .binary, options: 0) else { return [] }
-    setValue(key, data as CFData, appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container)
-    guard sync(appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container).boolValue else { return [] }
+    guard ContainerPrefs.set(key, data as CFData, appID: appID, container: container) else { return [] }
     return applied
+  }
+}
+
+enum MenuBarPositions {
+  static let key = "TrailingItemPreferredPositions"
+  static let appID = "com.apple.MenuBar"
+  static let container = home.appendingPathComponent("Library/Group Containers/com.apple.MenuBar").path
+
+  static func read() -> [String: Double]? {
+    guard let dict = ContainerPrefs.copy(key, appID: appID, container: container) as? [String: Any] else { return nil }
+    return dict.compactMapValues { ($0 as? NSNumber)?.doubleValue }
+  }
+
+  static func drifted(from saved: [String: Double], current: [String: Double]) -> [String] {
+    saved.compactMap { key, value in
+      guard let now = current[key], abs(now - value) > 0.5 else { return nil }
+      return key
+    }
+  }
+
+  static func restore(_ saved: [String: Double]) -> Int? {
+    guard var current = read() else { return nil }
+    let keys = drifted(from: saved, current: current)
+    guard !keys.isEmpty else { return 0 }
+    for key in keys { current[key] = saved[key] }
+    return ContainerPrefs.set(key, current as NSDictionary, appID: appID, container: container) ? keys.count : nil
+  }
+
+  static func displayName(of item: String) -> String {
+    if item.hasPrefix("module:") { return String(item.dropFirst("module:".count)) }
+    guard item.hasPrefix("status:") else { return item }
+    let owner = item.dropFirst("status:".count).components(separatedBy: "::")[0]
+    return TrackedApps.displayName(of: owner)
   }
 }
 
@@ -286,8 +326,17 @@ func loadLayout() -> SavedLayout? {
   return layout
 }
 
+enum LayoutError: Error { case unreadable }
+
 func saveLayout() throws -> SavedLayout {
-  let layout = SavedLayout(savedAt: Date(), apps: menuBarApps().filter { !$0.positions.isEmpty })
+  let previous = loadLayout()
+  let layout: SavedLayout
+  if usesAllowList {
+    guard let positions = MenuBarPositions.read() else { throw LayoutError.unreadable }
+    layout = SavedLayout(savedAt: Date(), apps: previous?.apps ?? [], menuBar: positions)
+  } else {
+    layout = SavedLayout(savedAt: Date(), apps: menuBarApps().filter { !$0.positions.isEmpty }, menuBar: previous?.menuBar)
+  }
   var portable = layout
   portable.apps = layout.apps.map { $0.mappingPaths(abbreviateHome) }
   let encoder = JSONEncoder()
@@ -297,6 +346,10 @@ func saveLayout() throws -> SavedLayout {
   try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
   try encoder.encode(portable).write(to: target, options: .atomic)
   return layout
+}
+
+func summary(of layout: SavedLayout) -> String {
+  usesAllowList ? "\(layout.menuBar?.count ?? 0) 個の項目" : "\(layout.apps.count) 個のアプリ"
 }
 
 func drifted(_ layout: SavedLayout) -> [AppEntry] {
@@ -394,7 +447,7 @@ final class HideSettings: ObservableObject {
   var onChange: () -> Void = {}
 
   func reload() {
-    guard TrackedApps.functions != nil, let states = TrackedApps.states() else {
+    guard ContainerPrefs.functions != nil, let states = TrackedApps.states() else {
       readable = false
       rows = []
       return
@@ -625,9 +678,9 @@ final class Controller: NSObject, NSMenuDelegate {
 
     if usesAllowList {
       addAllowListItems(to: menu)
-    } else {
-      addLayoutItems(to: menu)
+      menu.addItem(.separator())
     }
+    addLayoutItems(to: menu)
     menu.addItem(.separator())
     addSpacingItems(to: menu)
     menu.addItem(.separator())
@@ -638,7 +691,15 @@ final class Controller: NSObject, NSMenuDelegate {
   func addLayoutItems(to menu: NSMenu) {
     let layout = loadLayout()
     menu.addItem(item("いまの並びを保存", busy ? nil : #selector(saveCurrent)))
-    if let layout {
+    if usesAllowList, let saved = layout?.menuBar {
+      if let current = MenuBarPositions.read() {
+        let count = MenuBarPositions.drifted(from: saved, current: current).count
+        let title = count == 0 ? "保存した並びに戻す(ずれはありません)" : "保存した並びに戻す(\(count) 個の項目)"
+        menu.addItem(item(title, busy || count == 0 ? nil : #selector(restoreSaved)))
+      } else {
+        menu.addItem(item("保存した並びに戻す(並びを読めません)", nil))
+      }
+    } else if !usesAllowList, let layout {
       let count = drifted(layout).count
       let title = count == 0 ? "保存した並びに戻す(ずれはありません)" : "保存した並びに戻す(\(count) 個のアプリ)…"
       menu.addItem(item(title, busy || count == 0 ? nil : #selector(restoreSaved)))
@@ -720,7 +781,7 @@ final class Controller: NSObject, NSMenuDelegate {
   @objc func saveCurrent() {
     do {
       let layout = try saveLayout()
-      log("並びを保存しました(\(layout.apps.count) 個のアプリ)")
+      log("並びを保存しました(\(summary(of: layout)))")
     } catch {
       log("並びを保存できませんでした: \(error)")
     }
@@ -728,6 +789,15 @@ final class Controller: NSObject, NSMenuDelegate {
 
   @objc func restoreSaved() {
     guard let layout = loadLayout() else { return }
+    if usesAllowList {
+      guard let saved = layout.menuBar else { return }
+      if let count = MenuBarPositions.restore(saved) {
+        log("保存した並びに戻しました(\(count) 個の項目)")
+      } else {
+        log("並びを書き戻せませんでした")
+      }
+      return
+    }
     let targets = drifted(layout)
     guard !targets.isEmpty else { return }
     let names = targets.map { "・\($0.isSelf ? "menubar-tidy" : $0.name)" }.joined(separator: "\n")
@@ -785,7 +855,17 @@ func printList() {
 }
 
 if CommandLine.arguments.contains("--list") {
-  printList()
+  if usesAllowList {
+    guard let positions = MenuBarPositions.read() else {
+      print("メニューバーの並びを読めません")
+      exit(1)
+    }
+    for (key, value) in positions.sorted(by: { $0.value > $1.value }) {
+      print("\(Int(value))  \(MenuBarPositions.displayName(of: key))  [\(key)]")
+    }
+  } else {
+    printList()
+  }
   print("保存先: \(abbreviateHome(layoutURL().path))")
   exit(0)
 }
@@ -805,12 +885,29 @@ if CommandLine.arguments.contains("--tracked") {
 if CommandLine.arguments.contains("--save") {
   do {
     let layout = try saveLayout()
-    print("並びを保存しました(\(layout.apps.count) 個のアプリ): \(abbreviateHome(layoutURL().path))")
+    print("並びを保存しました(\(summary(of: layout))): \(abbreviateHome(layoutURL().path))")
     exit(0)
   } catch {
     print("並びを保存できませんでした: \(error)")
     exit(1)
   }
+}
+
+if CommandLine.arguments.contains("--restore") {
+  guard usesAllowList else {
+    print("macOS 26 以前では、メニューの「保存した並びに戻す」で戻してください")
+    exit(1)
+  }
+  guard let saved = loadLayout()?.menuBar else {
+    print("保存した並びがありません: \(abbreviateHome(layoutURL().path))")
+    exit(1)
+  }
+  guard let count = MenuBarPositions.restore(saved) else {
+    print("並びを書き戻せませんでした")
+    exit(1)
+  }
+  print("保存した並びに戻しました(\(count) 個の項目)")
+  exit(0)
 }
 
 let app = NSApplication.shared
