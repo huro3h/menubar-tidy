@@ -83,6 +83,131 @@ enum Prefs {
   }
 }
 
+enum TrackedApps {
+  typealias CopyFn = @convention(c) (CFString, CFString, CFString, CFString, CFString) -> Unmanaged<CFPropertyList>?
+  typealias SetFn = @convention(c) (CFString, CFPropertyList?, CFString, CFString, CFString, CFString) -> Void
+  typealias SyncFn = @convention(c) (CFString, CFString, CFString, CFString) -> DarwinBoolean
+
+  static let key = "trackedApplications" as CFString
+  static let appID = "group.com.apple.controlcenter" as CFString
+  static let container = home.appendingPathComponent("Library/Group Containers/group.com.apple.controlcenter").path as CFString
+
+  static let functions: (CopyFn, SetFn, SyncFn)? = {
+    guard let h = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_NOW),
+          let c = dlsym(h, "_CFPreferencesCopyValueWithContainer"),
+          let s = dlsym(h, "_CFPreferencesSetValueWithContainer"),
+          let y = dlsym(h, "_CFPreferencesSynchronizeWithContainer") else { return nil }
+    return (unsafeBitCast(c, to: CopyFn.self), unsafeBitCast(s, to: SetFn.self), unsafeBitCast(y, to: SyncFn.self))
+  }()
+
+  static var isSupported: Bool {
+    if #available(macOS 27, *) { return functions != nil }
+    return false
+  }
+
+  static func read() -> [Any]? {
+    guard let (copy, _, sync) = functions else { return nil }
+    _ = sync(appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container)
+    guard let value = copy(key, appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container)?.takeRetainedValue(),
+          let data = value as? Data,
+          let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [Any],
+          list.count % 2 == 0 else { return nil }
+    return list
+  }
+
+  static func id(ofKey key: Any) -> String? {
+    guard let key = key as? [String: Any] else { return nil }
+    if let id = (key["bundle"] as? [String: Any])?["_0"] as? String { return id }
+    if let url = ((key["adhocBinary"] as? [String: Any])?["_0"] as? [String: Any])?["relative"] as? String {
+      return URL(string: url)?.path
+    }
+    return nil
+  }
+
+  static func displayName(of id: String) -> String {
+    if id.hasPrefix("/") { return (id as NSString).lastPathComponent }
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+      return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    }
+    return id
+  }
+
+  static func states() -> [String: Bool]? {
+    guard let list = read() else { return nil }
+    var result: [String: Bool] = [:]
+    for i in stride(from: 0, to: list.count, by: 2) {
+      guard let id = id(ofKey: list[i]), let value = list[i + 1] as? [String: Any],
+            let allowed = value["isAllowed"] as? Bool else { continue }
+      result[id] = allowed
+    }
+    return result
+  }
+
+  @discardableResult
+  static func set(_ changes: [String: Bool]) -> Set<String> {
+    guard !changes.isEmpty, let (_, setValue, sync) = functions, var list = read() else { return [] }
+    var applied = Set<String>()
+    for i in stride(from: 0, to: list.count, by: 2) {
+      guard let id = id(ofKey: list[i]), let allowed = changes[id],
+            var value = list[i + 1] as? [String: Any], value["isAllowed"] is Bool else { continue }
+      value["isAllowed"] = allowed
+      list[i + 1] = value
+      applied.insert(id)
+    }
+    guard !applied.isEmpty,
+          let data = try? PropertyListSerialization.data(fromPropertyList: list, format: .binary, options: 0) else { return [] }
+    setValue(key, data as CFData, appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container)
+    guard sync(appID, kCFPreferencesCurrentUser, kCFPreferencesAnyHost, container).boolValue else { return [] }
+    return applied
+  }
+}
+
+let usesAllowList: Bool = {
+  if #available(macOS 27, *) { return true }
+  return false
+}()
+
+enum Concealer {
+  static let hiddenKey = "HiddenApps"
+  static let concealedKey = "ConcealedApps"
+
+  static var hidden: [String] {
+    get { UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [] }
+    set { UserDefaults.standard.set(newValue.sorted(), forKey: hiddenKey); UserDefaults.standard.synchronize() }
+  }
+
+  static var concealed: Set<String> {
+    get { Set(UserDefaults.standard.stringArray(forKey: concealedKey) ?? []) }
+    set { UserDefaults.standard.set(newValue.sorted(), forKey: concealedKey); UserDefaults.standard.synchronize() }
+  }
+
+  @discardableResult
+  static func apply(hide: Bool) -> Bool {
+    guard let states = TrackedApps.states() else { return false }
+    let desired = hide ? Set(hidden).subtracting([ownExecutablePath]) : []
+    var record = concealed
+    var changes: [String: Bool] = [:]
+    for id in record where !desired.contains(id) {
+      if states[id] == nil { record.remove(id) } else { changes[id] = true }
+    }
+    for id in desired where states[id] == true { changes[id] = false }
+    guard !changes.isEmpty else {
+      if record != concealed { concealed = record }
+      return true
+    }
+    let concealing = Set(changes.filter { !$0.value }.keys)
+    concealed = record.union(concealing)
+    let applied = TrackedApps.set(changes)
+    record.formUnion(concealing.intersection(applied))
+    record.subtract(changes.filter { $0.value }.keys.filter(applied.contains))
+    concealed = record
+    for (id, allowed) in changes where applied.contains(id) {
+      log("\(TrackedApps.displayName(of: id)): \(allowed ? "表示に戻しました" : "隠しました")")
+    }
+    return applied.count == changes.count
+  }
+}
+
 func prefsDomain(for app: NSRunningApplication) -> String? {
   if let id = app.bundleIdentifier {
     let container = home.appendingPathComponent("Library/Containers/\(id)/Data/Library/Preferences/\(id).plist").path
@@ -241,32 +366,72 @@ func symbol(_ name: String) -> NSImage? {
 
 final class Controller: NSObject, NSMenuDelegate {
   let icon: NSStatusItem
-  let separator: NSStatusItem
+  let separator: NSStatusItem?
   let menu = NSMenu()
   var revealed = false
   var busy = false
+  var signalSource: DispatchSourceSignal?
+  var reapplyTimer: Timer?
 
   override init() {
     icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     icon.autosaveName = iconAutosave
-    separator = NSStatusBar.system.statusItem(withLength: collapsedLength)
-    separator.autosaveName = separatorAutosave
+    if usesAllowList {
+      separator = nil
+    } else {
+      let s = NSStatusBar.system.statusItem(withLength: collapsedLength)
+      s.autosaveName = separatorAutosave
+      s.isVisible = true
+      s.button?.image = symbol("chevron.compact.left")
+      separator = s
+    }
     super.init()
 
     icon.isVisible = true
-    separator.isVisible = true
-    icon.button?.image = symbol("line.3.horizontal.decrease.circle")
     icon.button?.target = self
     icon.button?.action = #selector(iconClicked)
     icon.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-    separator.button?.image = symbol("chevron.compact.left")
     menu.delegate = self
     menu.autoenablesItems = false
+    if usesAllowList { watchForAllowList() }
     applyRevealState()
   }
 
+  func watchForAllowList() {
+    signal(SIGTERM, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    source.setEventHandler { [weak self] in self?.shutdown(0) }
+    source.resume()
+    signalSource = source
+
+    NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      for delay in [3.0, 10.0] {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.reapply() }
+      }
+    }
+    reapplyTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.reapply() }
+  }
+
+  func reapply() {
+    guard !revealed else { return }
+    Concealer.apply(hide: true)
+  }
+
   func applyRevealState() {
-    separator.length = revealed ? NSStatusItem.variableLength : collapsedLength
+    if let separator {
+      separator.length = revealed ? NSStatusItem.variableLength : collapsedLength
+      icon.button?.image = symbol("line.3.horizontal.decrease.circle")
+    } else {
+      if !Concealer.apply(hide: !revealed) { log("「メニューバーに表示を許可」の設定を書き換えられませんでした") }
+      icon.button?.image = symbol(revealed ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+    }
+  }
+
+  func shutdown(_ code: Int32) {
+    if usesAllowList { Concealer.apply(hide: false) }
+    exit(code)
   }
 
   @objc func iconClicked() {
@@ -293,6 +458,19 @@ final class Controller: NSObject, NSMenuDelegate {
     menu.addItem(item(revealed ? "隠したアイコンをしまう" : "隠したアイコンを表示", #selector(toggleReveal)))
     menu.addItem(.separator())
 
+    if usesAllowList {
+      addAllowListItems(to: menu)
+    } else {
+      addLayoutItems(to: menu)
+    }
+    menu.addItem(.separator())
+    addSpacingItems(to: menu)
+    menu.addItem(.separator())
+    if busy { menu.addItem(item("アプリを再起動しています…", nil)) }
+    menu.addItem(item("menubar-tidy を終了", #selector(quit)))
+  }
+
+  func addLayoutItems(to menu: NSMenu) {
     let layout = loadLayout()
     menu.addItem(item("いまの並びを保存", busy ? nil : #selector(saveCurrent)))
     if let layout {
@@ -306,8 +484,55 @@ final class Controller: NSObject, NSMenuDelegate {
       menu.addItem(item("保存した並びに戻す(未保存)", nil))
     }
     menu.addItem(item("保存先: \(abbreviateHome(layoutURL().path))", nil))
-    menu.addItem(.separator())
+  }
 
+  func addAllowListItems(to menu: NSMenu) {
+    guard TrackedApps.functions != nil, let states = TrackedApps.states() else {
+      menu.addItem(item("「メニューバーに表示を許可」の設定を読めません", nil))
+      menu.addItem(item("フルディスクアクセスの設定を開く…", #selector(openFullDiskAccess)))
+      return
+    }
+    let hidden = Set(Concealer.hidden)
+    let concealed = Concealer.concealed
+    let ids = Set(states.keys).union(hidden).subtracting([ownExecutablePath])
+    let rows = ids.map { ($0, TrackedApps.displayName(of: $0)) }
+      .sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
+
+    let sub = NSMenu()
+    sub.autoenablesItems = false
+    for (id, name) in rows {
+      var title = name
+      if states[id] == nil {
+        title += "(メニューバーに出ていません)"
+      } else if states[id] == false && !concealed.contains(id) {
+        title += "(システム設定でオフ)"
+      }
+      let it = item(title, #selector(toggleHiddenApp(_:)))
+      it.representedObject = id
+      it.state = hidden.contains(id) ? .on : .off
+      it.toolTip = id
+      sub.addItem(it)
+    }
+    let parent = NSMenuItem(title: "隠すアプリ", action: nil, keyEquivalent: "")
+    parent.submenu = sub
+    menu.addItem(parent)
+  }
+
+  @objc func toggleHiddenApp(_ sender: NSMenuItem) {
+    guard let id = sender.representedObject as? String else { return }
+    var hidden = Set(Concealer.hidden)
+    if hidden.contains(id) { hidden.remove(id) } else { hidden.insert(id) }
+    Concealer.hidden = Array(hidden)
+    applyRevealState()
+  }
+
+  @objc func openFullDiskAccess() {
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+      NSWorkspace.shared.open(url)
+    }
+  }
+
+  func addSpacingItems(to menu: NSMenu) {
     let spacingMenu = NSMenu()
     let current = Prefs.spacing()
     let defaultItem = item("macOS の既定", busy ? nil : #selector(setSpacing(_:)))
@@ -331,10 +556,6 @@ final class Controller: NSObject, NSMenuDelegate {
     let spacingItem = NSMenuItem(title: "アイコンの間隔", action: nil, keyEquivalent: "")
     spacingItem.submenu = spacingMenu
     menu.addItem(spacingItem)
-
-    menu.addItem(.separator())
-    if busy { menu.addItem(item("アプリを再起動しています…", nil)) }
-    menu.addItem(item("menubar-tidy を終了", #selector(quit)))
   }
 
   func item(_ title: String, _ action: Selector?) -> NSMenuItem {
@@ -374,7 +595,7 @@ final class Controller: NSObject, NSMenuDelegate {
       if let me = targets.first(where: \.isSelf) {
         Prefs.write(me.positions, to: me.domain)
         log("menubar-tidy 自身を起動し直します")
-        exit(restartExitCode)
+        self.shutdown(restartExitCode)
       }
     }
   }
@@ -394,7 +615,7 @@ final class Controller: NSObject, NSMenuDelegate {
                   "いま再起動する") else { return }
     run(targets.map { ($0, nil) }) {
       log("menubar-tidy 自身を起動し直します")
-      exit(restartExitCode)
+      self.shutdown(restartExitCode)
     }
   }
 
@@ -409,7 +630,7 @@ final class Controller: NSObject, NSMenuDelegate {
     }
   }
 
-  @objc func quit() { exit(0) }
+  @objc func quit() { shutdown(0) }
 }
 
 func printList() {
@@ -424,6 +645,18 @@ func printList() {
 if CommandLine.arguments.contains("--list") {
   printList()
   print("保存先: \(abbreviateHome(layoutURL().path))")
+  exit(0)
+}
+
+if CommandLine.arguments.contains("--tracked") {
+  guard let states = TrackedApps.states() else {
+    print("「メニューバーに表示を許可」の設定を読めません")
+    exit(1)
+  }
+  let concealed = Concealer.concealed
+  for (id, allowed) in states.sorted(by: { $0.key < $1.key }) {
+    print("\(allowed ? "on " : "off") \(concealed.contains(id) ? "*" : " ") \(id)")
+  }
   exit(0)
 }
 
