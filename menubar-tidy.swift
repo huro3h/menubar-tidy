@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 let home = FileManager.default.homeDirectoryForCurrentUser
 let positionPrefix = "NSStatusItem Preferred Position "
@@ -130,6 +131,14 @@ enum TrackedApps {
       return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
     }
     return id
+  }
+
+  static func icon(of id: String) -> NSImage {
+    if id.hasPrefix("/") { return NSWorkspace.shared.icon(forFile: id) }
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+      return NSWorkspace.shared.icon(forFile: url.path)
+    }
+    return NSWorkspace.shared.icon(for: .application)
   }
 
   static func states() -> [String: Bool]? {
@@ -364,6 +373,160 @@ func symbol(_ name: String) -> NSImage? {
   return image
 }
 
+func openFullDiskAccessSettings() {
+  if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+    NSWorkspace.shared.open(url)
+  }
+}
+
+struct HideRow: Identifiable {
+  let id: String
+  let name: String
+  let icon: NSImage
+  let note: String?
+  let hidden: Bool
+}
+
+final class HideSettings: ObservableObject {
+  @Published var rows: [HideRow] = []
+  @Published var readable = true
+  @Published var dropTarget: Bool?
+  var onChange: () -> Void = {}
+
+  func reload() {
+    guard TrackedApps.functions != nil, let states = TrackedApps.states() else {
+      readable = false
+      rows = []
+      return
+    }
+    readable = true
+    let hidden = Set(Concealer.hidden)
+    let concealed = Concealer.concealed
+    rows = Set(states.keys).union(hidden).subtracting([ownExecutablePath]).map { id in
+      var note: String?
+      if states[id] == nil {
+        note = "メニューバーに出ていません"
+      } else if states[id] == false && !concealed.contains(id) {
+        note = "システム設定でオフになっています"
+      }
+      return HideRow(id: id, name: TrackedApps.displayName(of: id), icon: TrackedApps.icon(of: id),
+                     note: note, hidden: hidden.contains(id))
+    }
+    .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+  }
+
+  func setHidden(_ id: String, _ value: Bool) {
+    var hidden = Set(Concealer.hidden)
+    if value { hidden.insert(id) } else { hidden.remove(id) }
+    Concealer.hidden = Array(hidden)
+    onChange()
+    reload()
+  }
+}
+
+struct AppTile: View {
+  let row: HideRow
+
+  var body: some View {
+    VStack(spacing: 4) {
+      Image(nsImage: row.icon)
+        .resizable()
+        .frame(width: 36, height: 36)
+        .opacity(row.note == nil ? 1 : 0.4)
+      Text(row.name)
+        .font(.caption)
+        .lineLimit(1)
+        .truncationMode(.tail)
+      if let note = row.note {
+        Text(note)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+          .lineLimit(2)
+          .multilineTextAlignment(.center)
+      }
+    }
+    .frame(width: 88)
+    .padding(.vertical, 6)
+    .contentShape(Rectangle())
+    .help(row.id)
+  }
+}
+
+struct Palette: View {
+  let title: String
+  let hint: String
+  let hides: Bool
+  @ObservedObject var model: HideSettings
+
+  var rows: [HideRow] { model.rows.filter { $0.hidden == hides } }
+  var targeted: Bool { model.dropTarget == hides }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(title).font(.headline)
+      ZStack {
+        RoundedRectangle(cornerRadius: 10)
+          .fill(Color(nsColor: .controlBackgroundColor))
+        RoundedRectangle(cornerRadius: 10)
+          .strokeBorder(targeted ? Color.accentColor : Color(nsColor: .separatorColor), lineWidth: targeted ? 2 : 1)
+        if rows.isEmpty {
+          Text(hint).font(.callout).foregroundStyle(.secondary)
+        }
+        ScrollView {
+          LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 4)], spacing: 4) {
+            ForEach(rows) { row in
+              AppTile(row: row)
+                .draggable(row.id)
+                .contextMenu {
+                  Button(hides ? "表示に移す" : "非表示に移す") { model.setHidden(row.id, !hides) }
+                }
+            }
+          }
+          .padding(8)
+        }
+      }
+      .frame(minHeight: 150)
+      .dropDestination(for: String.self) { ids, _ in
+        let moving = ids.filter { id in model.rows.contains { $0.id == id && $0.hidden != hides } }
+        for id in moving { model.setHidden(id, hides) }
+        return !moving.isEmpty
+      } isTargeted: { on in
+        if on { model.dropTarget = hides } else if model.dropTarget == hides { model.dropTarget = nil }
+      }
+    }
+  }
+}
+
+struct HideSettingsView: View {
+  @ObservedObject var model: HideSettings
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      if model.readable {
+        Text("アイコンをドラッグして、表示するアプリと隠すアプリを分けます。メニューバーの menubar-tidy のアイコンをクリックすると、隠したアプリを一時的に表示できます。")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        Palette(title: "表示", hint: "ここにドラッグすると表示に戻ります", hides: false, model: model)
+        Palette(title: "非表示", hint: "ここにドラッグすると隠れます", hides: true, model: model)
+      } else {
+        Text("「メニューバーに表示を許可」の設定を読めません")
+          .font(.headline)
+        Text("システム設定 > プライバシーとセキュリティ > フルディスクアクセス で、menubar-tidy(build/menubar-tidy)を許可してください。")
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+        HStack {
+          Button("フルディスクアクセスの設定を開く") { openFullDiskAccessSettings() }
+          Button("読み直す") { model.reload() }
+        }
+        Spacer()
+      }
+    }
+    .padding(16)
+    .frame(minWidth: 440, minHeight: 480)
+  }
+}
+
 final class Controller: NSObject, NSMenuDelegate {
   let icon: NSStatusItem
   let separator: NSStatusItem?
@@ -372,6 +535,8 @@ final class Controller: NSObject, NSMenuDelegate {
   var busy = false
   var signalSource: DispatchSourceSignal?
   var reapplyTimer: Timer?
+  let hideSettings = HideSettings()
+  var settingsWindow: NSWindow?
 
   override init() {
     icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -487,49 +652,26 @@ final class Controller: NSObject, NSMenuDelegate {
   }
 
   func addAllowListItems(to menu: NSMenu) {
-    guard TrackedApps.functions != nil, let states = TrackedApps.states() else {
-      menu.addItem(item("「メニューバーに表示を許可」の設定を読めません", nil))
-      menu.addItem(item("フルディスクアクセスの設定を開く…", #selector(openFullDiskAccess)))
-      return
-    }
-    let hidden = Set(Concealer.hidden)
-    let concealed = Concealer.concealed
-    let ids = Set(states.keys).union(hidden).subtracting([ownExecutablePath])
-    let rows = ids.map { ($0, TrackedApps.displayName(of: $0)) }
-      .sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
+    menu.addItem(item("設定…", #selector(openSettings)))
+  }
 
-    let sub = NSMenu()
-    sub.autoenablesItems = false
-    for (id, name) in rows {
-      var title = name
-      if states[id] == nil {
-        title += "(メニューバーに出ていません)"
-      } else if states[id] == false && !concealed.contains(id) {
-        title += "(システム設定でオフ)"
+  @objc func openSettings() {
+    hideSettings.reload()
+    if settingsWindow == nil {
+      hideSettings.onChange = { [weak self] in self?.applyRevealState() }
+      let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 560),
+                            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+      window.title = "menubar-tidy の設定"
+      window.isReleasedWhenClosed = false
+      window.contentView = NSHostingView(rootView: HideSettingsView(model: hideSettings))
+      window.center()
+      NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) {
+        [weak self] _ in self?.hideSettings.reload()
       }
-      let it = item(title, #selector(toggleHiddenApp(_:)))
-      it.representedObject = id
-      it.state = hidden.contains(id) ? .on : .off
-      it.toolTip = id
-      sub.addItem(it)
+      settingsWindow = window
     }
-    let parent = NSMenuItem(title: "隠すアプリ", action: nil, keyEquivalent: "")
-    parent.submenu = sub
-    menu.addItem(parent)
-  }
-
-  @objc func toggleHiddenApp(_ sender: NSMenuItem) {
-    guard let id = sender.representedObject as? String else { return }
-    var hidden = Set(Concealer.hidden)
-    if hidden.contains(id) { hidden.remove(id) } else { hidden.insert(id) }
-    Concealer.hidden = Array(hidden)
-    applyRevealState()
-  }
-
-  @objc func openFullDiskAccess() {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-      NSWorkspace.shared.open(url)
-    }
+    NSApp.activate(ignoringOtherApps: true)
+    settingsWindow?.makeKeyAndOrderFront(nil)
   }
 
   func addSpacingItems(to menu: NSMenu) {

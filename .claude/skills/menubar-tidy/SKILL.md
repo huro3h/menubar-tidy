@@ -14,7 +14,7 @@ Swift 1ファイル(`menubar-tidy.swift`)を `swiftc` でビルドし、`setup.s
 | | macOS 26 以前 | macOS 27 以降 |
 |---|---|---|
 | 隠す | 区切りの `length` で画面外へ押し出す | 「メニューバーに表示を許可」(`trackedApplications`)の `isAllowed` を切り替える |
-| 隠す対象 | 区切りより左にある項目 | 設定 `HiddenApps` に入れたアプリ(メニューの「隠すアプリ」で選ぶ) |
+| 隠す対象 | 区切りより左にある項目 | 設定 `HiddenApps` に入れたアプリ(メニューの「設定…」で開くウィンドウで選ぶ) |
 | 並びの保存と復元 | あり | なし(メニューに出さない) |
 | 要る許可 | なし | `build/menubar-tidy` へのフルディスクアクセス |
 
@@ -73,14 +73,30 @@ Swift 1ファイル(`menubar-tidy.swift`)を `swiftc` でビルドし、`setup.s
     `{"adhocBinary": {"_0": {"relative": "file:///…"}}}`。menubar-tidy の中ではバンドル ID か実行ファイルのパスを ID として扱う
   - 値: `{"location": <キー>, "menuItemLocations": [<キー>, …], "isAllowed": <Bool>}`
   - 書き換えるのは `isAllowed` だけにして、ほかは受け取ったまま書き戻す
-- 「隠すアプリ」のメニューには、`trackedApplications` の項目をそのまま並べる(menubar-tidy 自身は除く)。アイコンを出すプロセスと
+- 設定ウィンドウには、`trackedApplications` の項目をそのまま並べる(menubar-tidy 自身は除く)。アイコンを出すプロセスと
   スイッチの ID が違うアプリ(Docker Desktop はアイコンが `com.electron.dockerdesktop`、スイッチが外側の `Docker.app`)があるので、
   プロセスから ID を引かず、スイッチの ID で持つ
 - 一度も項目を出していないアプリは一覧になく、オフにできない。アプリの起動を `didLaunchApplicationNotification` で受けて
   3 秒後と 10 秒後に、さらに 60 秒ごとに適用し直す
 - グループコンテナはほかのアプリのデータとして保護されていて、フルディスクアクセスがないと `Operation not permitted` で読めない。
   許可は `build/menubar-tidy` に与える。TCC は署名の識別子と証明書で照合するので、同じ証明書で署名し直す限り、ビルドし直しても許可は残る
-- 関数が引けない・読めないときは何もせず、メニューに「設定を読めません」とフルディスクアクセスの設定を開く項目を出す
+- 関数が引けない・読めないときは何もせず、ウィンドウに「設定を読めません」とフルディスクアクセスの設定を開くボタンを出す
+
+設定ウィンドウ(メニューの「設定…」。`HideSettings` / `HideSettingsView` / `Palette` / `AppTile`):
+
+- SwiftUI のビューを `NSHostingView` で `NSWindow` に載せる。1ファイルを `swiftc` でビルドする構成を変えずに済むため。
+  アプリは `.accessory` のままで、開くときに `NSApp.activate` で前に出す
+- 上に「表示」、下に「非表示」のパレットを置き、アプリをアイコンと名前のタイルで並べる。タイルを `.draggable(id)`(文字列)で
+  もう一方のパレットの `.dropDestination(for: String.self)` へ落とすと、すぐ `HiddenApps` を書き換えて `applyRevealState` を呼ぶ。
+  隠している間に非表示へ移したアプリはその場で消える。タイルの右クリックメニューの「非表示に移す」「表示に移す」も同じ処理
+- パレット内の並びは名前順。macOS 27 では並び順を変えられないので、並べ替えは受け付けない
+- 状態の注記(「システム設定でオフになっています」「メニューバーに出ていません」)はアイコンを薄くして名前の下に出す
+- ウィンドウが前に来るたび(`didBecomeKeyNotification`)に `trackedApplications` を読み直す。閉じても破棄せず使い回す
+- **`@State` は使わない。** macOS 27 の SDK では `@State` がマクロ(`SwiftUIMacros.StateMacro`)になっていて、Command Line Tools の
+  `swiftc` ではプラグインが見つからずビルドできない。ビューの状態(ドロップ先の強調 `dropTarget` など)は `ObservableObject` に持たせる
+- ウィンドウを開くのは AX で試せる(メニューは右クリックで開くので、開くときだけ `CGEvent` でアイコンを右クリックし、
+  メニュー項目に `AXPress`)。ただしタイルのドラッグは `CGEvent` の合成では受け付けられず、SwiftUI の右クリックメニューは
+  `AXShowMenu` に出てこないので、パレット間の移動は手で試す
 
 記録と戻し方(`Concealer`):
 
